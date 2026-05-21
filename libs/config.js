@@ -54,6 +54,10 @@ module.exports = function(s){
     if(config.showLoginTypeSelector === undefined){config.showLoginTypeSelector = true}
     if(config.timezone === undefined){config.timezone = Intl.DateTimeFormat().resolvedOptions().timeZone}
     if(config.liveJpegApiEnabled === undefined){config.liveJpegApiEnabled = true}
+    if(config.go2rtc === undefined){config.go2rtc = {}}
+    if(config.go2rtc.enabled === undefined){config.go2rtc.enabled = false}
+    if(config.go2rtc.host === undefined){config.go2rtc.host = 'localhost'}
+    if(config.go2rtc.port === undefined){config.go2rtc.port = 1984}
     //Child Nodes
     if(config.childNodes === undefined)config.childNodes = {};
         //enabled

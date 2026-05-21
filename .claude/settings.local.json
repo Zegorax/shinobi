@@ -1,0 +1,7 @@
+{
+  "permissions": {
+    "allow": [
+      "Bash(git -C /c/Users/Rikkudo/Documents/Development/GitHub/Shinobi diff master libs/ffmpeg/builders.js)"
+    ]
+  }
+}

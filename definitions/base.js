@@ -2391,6 +2391,12 @@ module.exports = function(s,config,lang){
                   "icon": "arrows",
                   eval: `monitor.details.control === '1'`,
                },
+               "Two-Way Audio": {
+                  "label": lang['Two-Way Audio'] || 'Two-Way Audio',
+                  "class": "warning two-way-audio-talk-btn",
+                  "icon": "microphone",
+                  eval: `monitor.details.two_way_audio === '1'`,
+               },
                "Show Logs": {
                   "label": lang['Show Logs'],
                   "class": "warning toggle-live-grid-monitor-logs",

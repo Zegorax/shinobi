@@ -4,6 +4,7 @@ $(document).ready(function(e){
     var monitorPops = {}
     var liveGridElements = {}
     var runningJpegStreams = {}
+    var loadedTwoWayAudio = {}
     var liveGridTab = $('#tab-liveGrid')
     var liveGrid = $('#monitors_live')
     var liveGridData = null
@@ -1321,6 +1322,45 @@ $(document).ready(function(e){
         // console.log('setDetectionDrawDelay',monitorId, value)
         setDetectionDrawDelay(monitorId, value)
     })
+    async function startTwoWayAudio(monitorId) {
+        var monitor = loadedMonitors[monitorId]
+        if (!monitor) return
+        try {
+            var stream = await navigator.mediaDevices.getUserMedia({ audio: true, video: false })
+            var pc = new RTCPeerConnection()
+            stream.getTracks().forEach(function(track) { pc.addTrack(track, stream) })
+            var offer = await pc.createOffer()
+            await pc.setLocalDescription(offer)
+            await new Promise(function(resolve) {
+                if (pc.iceGatheringState === 'complete') { resolve(); return }
+                pc.onicegatheringstatechange = function() {
+                    if (pc.iceGatheringState === 'complete') resolve()
+                }
+                setTimeout(resolve, 3000)
+            })
+            var response = await fetch(getApiPrefix('go2rtc') + '/' + monitorId + '/webrtc', {
+                method: 'POST',
+                body: pc.localDescription.sdp,
+                headers: { 'Content-Type': 'application/sdp' }
+            })
+            if (!response.ok) throw new Error('go2rtc returned ' + response.status)
+            var answerSdp = await response.text()
+            await pc.setRemoteDescription({ type: 'answer', sdp: answerSdp })
+            loadedTwoWayAudio[monitorId] = { pc: pc, stream: stream }
+            $('#monitor_live_' + monitorId + ' .two-way-audio-talk-btn').addClass('active').attr('title', 'Stop Two-Way Audio')
+        } catch(err) {
+            console.error('Two-way audio failed:', err)
+            new PNotify({ title: 'Two-Way Audio', text: err.message, type: 'error' })
+        }
+    }
+    function stopTwoWayAudio(monitorId) {
+        var session = loadedTwoWayAudio[monitorId]
+        if (!session) return
+        session.stream.getTracks().forEach(function(t) { t.stop() })
+        session.pc.close()
+        delete loadedTwoWayAudio[monitorId]
+        $('#monitor_live_' + monitorId + ' .two-way-audio-talk-btn').removeClass('active').attr('title', 'Two-Way Audio')
+    }
     $('body')
     .resize(function(){
         resetAllLiveGridDimensionsInMemory()
@@ -1395,6 +1435,14 @@ $(document).ready(function(e){
         var monitorItem = $(this).parents('[data-mid]').attr('data-mid')
         drawPtzControlsOnLiveGridBlock(monitorItem)
         setGamepadMonitorSelection()
+    })
+    .on('click','.two-way-audio-talk-btn',function(){
+        var monitorId = $(this).parents('[data-mid]').attr('data-mid')
+        if (loadedTwoWayAudio[monitorId]) {
+            stopTwoWayAudio(monitorId)
+        } else {
+            startTwoWayAudio(monitorId)
+        }
     })
     .on('click','.toggle-live-grid-monitor-menu,.mdl-overlay-menu-backdrop',function(){
         var monitorItem = $(this).parents('[data-mid]')

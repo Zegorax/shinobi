@@ -83,6 +83,10 @@ require('./libs/ffmpeg.js')(s,config,lang, async () => {
     require('./libs/shinobiHub.js')(s,config,lang,app,io)
     //onvif, ptz engine
     require('./libs/control.js')(s,config,lang,app,io)
+    //go2rtc two-way audio bridge
+    if(config.go2rtc && config.go2rtc.enabled){
+        require('./libs/go2rtc.js')(s,config,lang)
+    }
     //ffprobe, onvif engine
     require('./libs/scanners.js')(s,config,lang,app,io)
     //scheduling engine

@@ -1,5 +1,6 @@
 var express = require('express');
 var fs = require('fs');
+var http = require('http');
 var bodyParser = require('body-parser');
 var os = require('os');
 var moment = require('moment');
@@ -442,6 +443,51 @@ module.exports = function(s,config,lang,app){
             },res,req);
         },res,req);
     });
+    /**
+    * API : Proxy WebRTC signaling to go2rtc for two-way audio
+    */
+    app.post(config.webPaths.apiPrefix+':auth/go2rtc/:ke/:id/webrtc', function(req, res) {
+        if (!config.go2rtc || !config.go2rtc.enabled) {
+            res.status(503).json({ ok: false, msg: 'go2rtc is not enabled' })
+            return
+        }
+        s.auth(req.params, function(user) {
+            const monitorId = req.params.id
+            if (cantLiveStreamPermission(user, monitorId, 'watch_stream')) {
+                s.closeJsonResponse(res, { ok: false, msg: lang['Not Authorized'] })
+                return
+            }
+            const monitorConfig = s.group[req.params.ke] && s.group[req.params.ke].rawMonitorConfigurations[monitorId]
+            if (!monitorConfig || !monitorConfig.details || monitorConfig.details.two_way_audio !== '1') {
+                res.status(403).json({ ok: false, msg: 'Two-way audio not enabled for this monitor' })
+                return
+            }
+            const streamName = 'shinobi_' + req.params.ke + '_' + monitorId
+            let body = Buffer.alloc(0)
+            req.on('data', function(chunk) { body = Buffer.concat([body, chunk]) })
+            req.on('end', function() {
+                const proxyReq = http.request({
+                    hostname: config.go2rtc.host,
+                    port: config.go2rtc.port,
+                    path: '/api/webrtc?src=' + encodeURIComponent(streamName),
+                    method: 'POST',
+                    headers: {
+                        'Content-Type': req.headers['content-type'] || 'application/sdp',
+                        'Content-Length': body.length,
+                    },
+                }, function(proxyRes) {
+                    res.status(proxyRes.statusCode)
+                    res.set('Content-Type', proxyRes.headers['content-type'] || 'application/sdp')
+                    proxyRes.pipe(res)
+                })
+                proxyReq.on('error', function(err) {
+                    res.status(503).json({ ok: false, msg: 'go2rtc unreachable: ' + err.message })
+                })
+                proxyReq.write(body)
+                proxyReq.end()
+            })
+        }, res, req)
+    })
     /**
     * Page : Get WallView
      */

@@ -4176,7 +4176,33 @@ module.exports = (s,config,lang) => {
                },
              ]
          },
-          "Hidden": {
+          "Two-Way Audio": {
+             "name": "Two-Way Audio",
+             "color": "teal",
+             "id": "monSectionTwoWayAudio",
+             "isSection": true,
+             "info": [
+                 {
+                     "name": "detail=two_way_audio",
+                     "field": "Two-Way Audio",
+                     "description": "Enable microphone talk-back to this camera via go2rtc. Requires go2rtc to be running and enabled in conf.json.",
+                     "default": "0",
+                     "selector": "h_twa",
+                     "fieldType": "select",
+                     "possible": yesNoPossibility,
+                 },
+                 {
+                     hidden: true,
+                     "name": "detail=two_way_audio_url",
+                     "field": "Back-Channel URL",
+                     "form-group-class": "h_twa_input h_twa_1",
+                     "description": "Optional RTSP URL for the audio back-channel (leave blank to use the monitor's main stream URL).",
+                     "default": "",
+                     "example": "rtsp://user:pass@192.168.1.100/backchannel",
+                 },
+             ]
+         },
+         "Hidden": {
               hidden: true,
              "name": "",
              "color": "",
