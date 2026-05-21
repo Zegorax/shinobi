@@ -1,32 +1,36 @@
-// https://us-east-1.console.aws.amazon.com/iamv2/home#/users
-//
-// Requires:
-//   npm install @aws-sdk/client-s3 @aws-sdk/lib-storage
-//
-// Memory notes:
-// - Uploads go through @aws-sdk/lib-storage's Upload (multipart) so the
-//   source stream is never buffered whole in RAM. Each upload is bounded
-//   to roughly partSize * queueSize bytes (~20 MB with the defaults below).
-// - Every fs.createReadStream is destroyed in a finally block, including
-//   on errors, to avoid leaking file descriptors.
-// - The S3Client is .destroy()'d on group unload so the HTTP agent and
-//   any keep-alive sockets are released.
-
 const fs = require('fs');
 const {
     S3Client,
     DeleteObjectCommand,
     GetObjectCommand,
+    HeadObjectCommand,
     StorageClass,
 } = require("@aws-sdk/client-s3");
 const { Upload } = require("@aws-sdk/lib-storage");
 
 module.exports = function (s, config, lang) {
-    // ---- helpers --------------------------------------------------------
+    const inFlightUploads = new Set();
+    const inFlightKey = (groupKey, s3Key) => `${groupKey}::${s3Key}`;
 
     const safeDestroyStream = (stream) => {
         if (stream && !stream.destroyed) {
             try { stream.destroy(); } catch (_) { /* ignore */ }
+        }
+    };
+
+    const objectExistsInS3 = async (groupKey, bucket, key) => {
+        const client = s.group[groupKey] && s.group[groupKey].aws_s3;
+        if (!client) return false;
+        try {
+            await client.send(new HeadObjectCommand({ Bucket: bucket, Key: key }));
+            return true;
+        } catch (err) {
+            const status = err && err.$metadata && err.$metadata.httpStatusCode;
+            if (err && (err.name === 'NotFound' || err.name === 'NoSuchKey' || status === 404)) {
+                return false;
+            }
+            console.error('S3 HeadObject error for', key, '-', err && err.message);
+            return false;
         }
     };
 
@@ -48,17 +52,6 @@ module.exports = function (s, config, lang) {
         return await genericRequest(groupKey, new DeleteObjectCommand(options));
     };
 
-    /**
-     * Stream-based multipart upload.
-     *
-     * PutObjectCommand with a Readable of unknown length will buffer the
-     * full body in memory to compute Content-Length. For video files that
-     * is unacceptable. Upload (from @aws-sdk/lib-storage) does multipart
-     * uploads with bounded memory and aborts cleanly on failure.
-     *
-     * The caller passes the file stream in twice: once as Body and once
-     * as `sourceStream` so we can guarantee it is destroyed in finally.
-     */
     const uploadStream = async (groupKey, params, sourceStream) => {
         const response = { ok: true };
         const client = s.group[groupKey] && s.group[groupKey].aws_s3;
@@ -82,13 +75,8 @@ module.exports = function (s, config, lang) {
             upload = new Upload({
                 client,
                 params,
-                // ~5 MB parts, up to 4 in flight => ~20 MB RAM ceiling per upload.
-                // Tune queueSize down if you run many concurrent recordings.
                 partSize: 5 * 1024 * 1024,
                 queueSize: 4,
-                // Abort multipart on failure so we don't pay storage for
-                // orphaned parts. Run a lifecycle rule on the bucket to
-                // sweep any that slip through.
                 leavePartsOnError: false,
             });
             await upload.done();
@@ -200,24 +188,48 @@ module.exports = function (s, config, lang) {
         if (!k) k = {};
         const groupKey = insertQuery.ke;
         if (
-            s.group[groupKey].aws_s3 &&
-            s.group[groupKey].init.use_aws_s3 !== '0' &&
-            s.group[groupKey].init.aws_s3_save === '1'
+            !s.group[groupKey].aws_s3 ||
+            s.group[groupKey].init.use_aws_s3 === '0' ||
+            s.group[groupKey].init.aws_s3_save !== '1'
         ) {
-            const filename = `${s.formattedTime(insertQuery.time)}.${insertQuery.ext}`;
-            const sourcePath = k.dir + filename;
-            const saveLocation =
-                s.group[groupKey].init.aws_s3_dir + groupKey + '/' + e.mid + '/' + filename;
+            return;
+        }
 
-            const fileStream = fs.createReadStream(sourcePath);
+        const filename = `${s.formattedTime(insertQuery.time)}.${insertQuery.ext}`;
+        const sourcePath = k.dir + filename;
+        const bucket = s.group[groupKey].init.aws_s3_bucket;
+        const saveLocation =
+            s.group[groupKey].init.aws_s3_dir + groupKey + '/' + e.mid + '/' + filename;
+        const flightKey = inFlightKey(groupKey, saveLocation);
 
-            uploadStream(groupKey, {
-                Bucket: s.group[groupKey].init.aws_s3_bucket,
-                Key: saveLocation,
-                Body: fileStream,
-                ContentType: 'video/' + e.ext,
-                StorageClass: s.group[groupKey].init.aws_storage_class || StorageClass.STANDARD,
-            }, fileStream).then((response) => {
+        // Guard 1: another in-process upload is already handling this key.
+        if (inFlightUploads.has(flightKey)) {
+            console.log(`S3: skipping ${saveLocation} - upload already in progress`);
+            return;
+        }
+
+        // Reserve the slot synchronously, BEFORE the await on HeadObject.
+        // Otherwise two callers could both pass the in-flight check, both
+        // await HeadObject, both see "not there", and both upload.
+        inFlightUploads.add(flightKey);
+
+        (async () => {
+            try {
+                // Guard 2: object is already in the bucket.
+                if (await objectExistsInS3(groupKey, bucket, saveLocation)) {
+                    console.log(`S3: skipping ${saveLocation} - already exists in bucket`);
+                    return;
+                }
+
+                const fileStream = fs.createReadStream(sourcePath);
+                const response = await uploadStream(groupKey, {
+                    Bucket: bucket,
+                    Key: saveLocation,
+                    Body: fileStream,
+                    ContentType: 'video/' + e.ext,
+                    StorageClass: s.group[groupKey].init.aws_storage_class || StorageClass.STANDARD,
+                }, fileStream);
+
                 if (response.err) {
                     s.userLog(e, { type: lang['Amazon S3 Upload Error'], msg: response.err });
                 }
@@ -244,8 +256,12 @@ module.exports = function (s, config, lang) {
                     });
                     s.purgeCloudDiskForGroup(e, 's3');
                 }
-            });
-        }
+            } catch (err) {
+                console.error('S3 uploadVideo error:', err);
+            } finally {
+                inFlightUploads.delete(flightKey);
+            }
+        })();
     }
 
     // ---- timelapse ------------------------------------------------------
@@ -253,25 +269,48 @@ module.exports = function (s, config, lang) {
     function onInsertTimelapseFrame(monitorObject, queryInfo, filePath) {
         const e = monitorObject;
         if (
-            s.group[e.ke].aws_s3 &&
-            s.group[e.ke].init.use_aws_s3 !== '0' &&
-            s.group[e.ke].init.aws_s3_save === '1'
+            !s.group[e.ke].aws_s3 ||
+            s.group[e.ke].init.use_aws_s3 === '0' ||
+            s.group[e.ke].init.aws_s3_save !== '1'
         ) {
-            const saveLocation =
-                s.group[e.ke].init.aws_s3_dir + e.ke + '/' + e.mid + '_timelapse/' + queryInfo.filename;
+            return;
+        }
 
-            const fileStream = fs.createReadStream(filePath);
+        const groupKey = e.ke;
+        const bucket = s.group[groupKey].init.aws_s3_bucket;
+        const saveLocation =
+            s.group[groupKey].init.aws_s3_dir + groupKey + '/' + e.mid + '_timelapse/' + queryInfo.filename;
+        const flightKey = inFlightKey(groupKey, saveLocation);
 
-            uploadStream(e.ke, {
-                Bucket: s.group[e.ke].init.aws_s3_bucket,
-                Key: saveLocation,
-                Body: fileStream,
-                ContentType: 'image/jpeg',
-            }, fileStream).then((response) => {
+        // Guard 1: another in-process upload is already handling this key.
+        if (inFlightUploads.has(flightKey)) {
+            console.log(`S3: skipping timelapse ${saveLocation} - upload already in progress`);
+            return;
+        }
+
+        // Reserve synchronously, before any await — same reasoning as uploadVideo.
+        inFlightUploads.add(flightKey);
+
+        (async () => {
+            try {
+                // Guard 2: frame is already in the bucket.
+                if (await objectExistsInS3(groupKey, bucket, saveLocation)) {
+                    console.log(`S3: skipping timelapse ${saveLocation} - already exists in bucket`);
+                    return;
+                }
+
+                const fileStream = fs.createReadStream(filePath);
+                const response = await uploadStream(groupKey, {
+                    Bucket: bucket,
+                    Key: saveLocation,
+                    Body: fileStream,
+                    ContentType: 'image/jpeg',
+                }, fileStream);
+
                 if (response.err) {
                     s.userLog(e, { type: lang['Amazon S3 Upload Error'], msg: response.err });
                 }
-                if (s.group[e.ke].init.aws_s3_log === '1' && response.ok) {
+                if (s.group[groupKey].init.aws_s3_log === '1' && response.ok) {
                     s.knexQuery({
                         action: "insert",
                         table: "Cloud Timelapse Frames",
@@ -286,14 +325,18 @@ module.exports = function (s, config, lang) {
                             href: '',
                         },
                     });
-                    s.setCloudDiskUsedForGroup(e.ke, {
+                    s.setCloudDiskUsedForGroup(groupKey, {
                         amount: s.kilobyteToMegabyte(queryInfo.size),
                         storageType: 's3',
                     }, 'timelapseFrames');
                     s.purgeCloudDiskForGroup(e, 's3', 'timelapseFrames');
                 }
-            });
-        }
+            } catch (err) {
+                console.error('S3 onInsertTimelapseFrame error:', err);
+            } finally {
+                inFlightUploads.delete(flightKey);
+            }
+        })();
     }
 
     function onDeleteTimelapseFrameFromCloud(e, frame, callback) {
@@ -352,6 +395,8 @@ module.exports = function (s, config, lang) {
         onAccountSave: cloudDiskUseStartup,
         onInsertTimelapseFrame: (() => {}) || onInsertTimelapseFrame,
         onDeleteTimelapseFrameFromCloud: ((e, frame, callback) => {callback()}) || onDeleteTimelapseFrameFromCloud,
+        // onInsertTimelapseFrame: onInsertTimelapseFrame,
+        // onDeleteTimelapseFrameFromCloud: onDeleteTimelapseFrameFromCloud,
         onGetVideoData,
     });
 
