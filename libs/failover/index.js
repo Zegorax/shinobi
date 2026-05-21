@@ -1,5 +1,5 @@
 module.exports = (s,app,config,lang) => {
-    s.onBeforeLoadedUsersAtStartup(() => {
+    s.onLoadedUsersAtStartup(() => {
         if(config.userHasSubscribed){
             if(config.isFailover){
                 require('./isFailover.js')(s,app,config,lang)
