@@ -28,6 +28,13 @@ const {
 const { Upload } = require("@aws-sdk/lib-storage");
 
 module.exports = function (s, config, lang) {
+    // ---- resource caps -------------------------------------------------
+    const MAX_CONCURRENT_UPLOADS_PER_GROUP = 4;
+    const UPLOAD_TIMEOUT_MS = 10 * 60 * 1000;
+    const HEAD_TIMEOUT_MS = 8 * 1000;
+    const CONNECTION_TIMEOUT_MS = 10 * 1000;
+    const SOCKET_TIMEOUT_MS = 60 * 1000;
+
     // ---- in-flight tracker ---------------------------------------------
     //
     // Keys are `${groupKey}::${s3Key}`. We add before starting the upload
@@ -36,6 +43,15 @@ module.exports = function (s, config, lang) {
     // + timestamp from both racing to upload the same file.
     const inFlightUploads = new Set();
     const inFlightKey = (groupKey, s3Key) => `${groupKey}::${s3Key}`;
+
+    // ---- per-group concurrency counter ---------------------------------
+    const activeUploadsByGroup = new Map();
+    const activeCount = (groupKey) => activeUploadsByGroup.get(groupKey) || 0;
+    const bumpActive = (groupKey, delta) => {
+        const next = activeCount(groupKey) + delta;
+        if (next <= 0) activeUploadsByGroup.delete(groupKey);
+        else activeUploadsByGroup.set(groupKey, next);
+    };
 
     // ---- helpers --------------------------------------------------------
 
@@ -76,10 +92,16 @@ module.exports = function (s, config, lang) {
         }
 
         let upload;
-        let streamErr = null;
+        let settled = false;
+        let timeoutTimer = null;
+
         const onStreamError = (err) => {
-            streamErr = err;
-            console.error('WHCS upload source stream error:', err);
+            // After the upload has settled, the SDK destroys the source
+            // stream during cleanup, which emits 'error' with an AbortError.
+            // Expected — don't log or re-abort.
+            if (settled) return;
+            if (err && err.name === 'AbortError') return;
+            console.error('WHCS upload source stream error:', err && err.message);
             if (upload) {
                 try { upload.abort(); } catch (_) { /* ignore */ }
             }
@@ -94,13 +116,21 @@ module.exports = function (s, config, lang) {
                 queueSize: 4,
                 leavePartsOnError: false,
             });
+
+            // Hard ceiling on wall-clock time across all retries.
+            timeoutTimer = setTimeout(() => {
+                console.error('WHCS upload timeout, aborting:', params.Key);
+                try { upload.abort(); } catch (_) { /* ignore */ }
+            }, UPLOAD_TIMEOUT_MS);
+
             await upload.done();
-            if (streamErr) throw streamErr;
         } catch (err) {
-            console.error('WHCS uploadStream', groupKey, err);
+            console.error('WHCS uploadStream', groupKey, err && err.message);
             response.ok = false;
             response.err = err;
         } finally {
+            settled = true;
+            if (timeoutTimer) clearTimeout(timeoutTimer);
             sourceStream.removeListener('error', onStreamError);
             safeDestroyStream(sourceStream);
         }
@@ -116,8 +146,13 @@ module.exports = function (s, config, lang) {
     const objectExistsInBucket = async (groupKey, bucket, key) => {
         const client = s.group[groupKey] && s.group[groupKey].whcs;
         if (!client) return false;
+        const controller = new AbortController();
+        const timer = setTimeout(() => controller.abort(), HEAD_TIMEOUT_MS);
         try {
-            await client.send(new HeadObjectCommand({ Bucket: bucket, Key: key }));
+            await client.send(
+                new HeadObjectCommand({ Bucket: bucket, Key: key }),
+                { abortSignal: controller.signal }
+            );
             return true;
         } catch (err) {
             const status = err && err.$metadata && err.$metadata.httpStatusCode;
@@ -126,6 +161,8 @@ module.exports = function (s, config, lang) {
             }
             console.error('WHCS HeadObject error for', key, '-', err && err.message);
             return false;
+        } finally {
+            clearTimeout(timer);
         }
     };
 
@@ -188,6 +225,10 @@ module.exports = function (s, config, lang) {
                 },
                 region: userDetails.whcs_region || null,
                 maxAttempts: 3,
+                requestHandler: {
+                    connectionTimeout: CONNECTION_TIMEOUT_MS,
+                    socketTimeout: SOCKET_TIMEOUT_MS,
+                },
             });
         }
     }
@@ -236,6 +277,15 @@ module.exports = function (s, config, lang) {
             return;
         }
 
+        // Guard 0: too many uploads already in flight for this group.
+        if (activeCount(groupKey) >= MAX_CONCURRENT_UPLOADS_PER_GROUP) {
+            console.warn(
+                `WHCS: dropping upload for group ${groupKey} - concurrency limit ` +
+                `(${MAX_CONCURRENT_UPLOADS_PER_GROUP}) reached. Local file kept on disk.`
+            );
+            return;
+        }
+
         const filename = `${s.formattedTime(insertQuery.time)}.${insertQuery.ext}`;
         const sourcePath = k.dir + filename;
         const bucket = s.group[groupKey].init.whcs_bucket;
@@ -252,6 +302,7 @@ module.exports = function (s, config, lang) {
         // Reserve synchronously, before any await — prevents two callers
         // both passing the HeadObject check and both uploading.
         inFlightUploads.add(flightKey);
+        bumpActive(groupKey, +1);
 
         (async () => {
             try {
@@ -299,6 +350,7 @@ module.exports = function (s, config, lang) {
                 console.error('WHCS uploadVideo error:', err);
             } finally {
                 inFlightUploads.delete(flightKey);
+                bumpActive(groupKey, -1);
             }
         })();
     }
@@ -316,6 +368,15 @@ module.exports = function (s, config, lang) {
         }
 
         const groupKey = e.ke;
+
+        if (activeCount(groupKey) >= MAX_CONCURRENT_UPLOADS_PER_GROUP) {
+            console.warn(
+                `WHCS: dropping timelapse frame for group ${groupKey} - concurrency limit ` +
+                `(${MAX_CONCURRENT_UPLOADS_PER_GROUP}) reached.`
+            );
+            return;
+        }
+
         const bucket = s.group[groupKey].init.whcs_bucket;
         const saveLocation =
             s.group[groupKey].init.whcs_dir + groupKey + '/' + e.mid + '_timelapse/' + queryInfo.filename;
@@ -326,6 +387,7 @@ module.exports = function (s, config, lang) {
             return;
         }
         inFlightUploads.add(flightKey);
+        bumpActive(groupKey, +1);
 
         (async () => {
             try {
@@ -372,6 +434,7 @@ module.exports = function (s, config, lang) {
                 console.error('WHCS onInsertTimelapseFrame error:', err);
             } finally {
                 inFlightUploads.delete(flightKey);
+                bumpActive(groupKey, -1);
             }
         })();
     }

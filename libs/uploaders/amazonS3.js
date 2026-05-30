@@ -1,3 +1,17 @@
+// https://us-east-1.console.aws.amazon.com/iamv2/home#/users
+//
+// Requires:
+//   npm install @aws-sdk/client-s3 @aws-sdk/lib-storage
+//
+// Memory notes:
+// - Uploads go through @aws-sdk/lib-storage's Upload (multipart) so the
+//   source stream is never buffered whole in RAM. Each upload is bounded
+//   to roughly partSize * queueSize bytes (~20 MB with the defaults below).
+// - Every fs.createReadStream is destroyed in a finally block, including
+//   on errors, to avoid leaking file descriptors.
+// - The S3Client is .destroy()'d on group unload so the HTTP agent and
+//   any keep-alive sockets are released.
+
 const fs = require('fs');
 const {
     S3Client,
@@ -9,8 +23,35 @@ const {
 const { Upload } = require("@aws-sdk/lib-storage");
 
 module.exports = function (s, config, lang) {
+    // ---- resource caps -------------------------------------------------
+    //
+    // These bound resident memory and FD usage when the network is
+    // unhealthy (DNS flapping, packet loss, etc.). Tune them in one place.
+    const MAX_CONCURRENT_UPLOADS_PER_GROUP = 4;
+    const UPLOAD_TIMEOUT_MS = 10 * 60 * 1000; // 10 min per upload, all retries combined
+    const HEAD_TIMEOUT_MS = 8 * 1000;         // 8 s for the existence probe
+    const CONNECTION_TIMEOUT_MS = 10 * 1000;  // time to open a TCP connection
+    const SOCKET_TIMEOUT_MS = 60 * 1000;      // idle time per socket
+
+    // ---- in-flight tracker ---------------------------------------------
+    //
+    // Keys are `${groupKey}::${s3Key}`. We add before starting the upload
+    // and remove in a finally block so a crash inside Upload still clears
+    // the entry. This prevents two concurrent recordings for the same
+    // monitor + timestamp from both racing to upload the same file.
     const inFlightUploads = new Set();
     const inFlightKey = (groupKey, s3Key) => `${groupKey}::${s3Key}`;
+
+    // ---- per-group concurrency counter ---------------------------------
+    const activeUploadsByGroup = new Map();
+    const activeCount = (groupKey) => activeUploadsByGroup.get(groupKey) || 0;
+    const bumpActive = (groupKey, delta) => {
+        const next = activeCount(groupKey) + delta;
+        if (next <= 0) activeUploadsByGroup.delete(groupKey);
+        else activeUploadsByGroup.set(groupKey, next);
+    };
+
+    // ---- helpers --------------------------------------------------------
 
     const safeDestroyStream = (stream) => {
         if (stream && !stream.destroyed) {
@@ -18,11 +59,23 @@ module.exports = function (s, config, lang) {
         }
     };
 
+    /**
+     * Returns true if the object exists in S3.
+     * - 404 / NotFound => false (we should upload).
+     * - Other errors (403, network, throttling) => false with a log line;
+     *   we prefer "try to upload" over "silently skip a backup". If you'd
+     *   rather skip on any error, flip the return to true in that branch.
+     */
     const objectExistsInS3 = async (groupKey, bucket, key) => {
         const client = s.group[groupKey] && s.group[groupKey].aws_s3;
         if (!client) return false;
+        const controller = new AbortController();
+        const timer = setTimeout(() => controller.abort(), HEAD_TIMEOUT_MS);
         try {
-            await client.send(new HeadObjectCommand({ Bucket: bucket, Key: key }));
+            await client.send(
+                new HeadObjectCommand({ Bucket: bucket, Key: key }),
+                { abortSignal: controller.signal }
+            );
             return true;
         } catch (err) {
             const status = err && err.$metadata && err.$metadata.httpStatusCode;
@@ -31,6 +84,8 @@ module.exports = function (s, config, lang) {
             }
             console.error('S3 HeadObject error for', key, '-', err && err.message);
             return false;
+        } finally {
+            clearTimeout(timer);
         }
     };
 
@@ -52,6 +107,17 @@ module.exports = function (s, config, lang) {
         return await genericRequest(groupKey, new DeleteObjectCommand(options));
     };
 
+    /**
+     * Stream-based multipart upload.
+     *
+     * PutObjectCommand with a Readable of unknown length will buffer the
+     * full body in memory to compute Content-Length. For video files that
+     * is unacceptable. Upload (from @aws-sdk/lib-storage) does multipart
+     * uploads with bounded memory and aborts cleanly on failure.
+     *
+     * The caller passes the file stream in twice: once as Body and once
+     * as `sourceStream` so we can guarantee it is destroyed in finally.
+     */
     const uploadStream = async (groupKey, params, sourceStream) => {
         const response = { ok: true };
         const client = s.group[groupKey] && s.group[groupKey].aws_s3;
@@ -61,10 +127,17 @@ module.exports = function (s, config, lang) {
         }
 
         let upload;
-        let streamErr = null;
+        let settled = false;
+        let timeoutTimer = null;
+
         const onStreamError = (err) => {
-            streamErr = err;
-            console.error('S3 upload source stream error:', err);
+            // After the upload has settled (succeeded, failed, or timed out),
+            // the SDK destroys the source stream as part of cleanup, which
+            // emits 'error' with an AbortError. That's expected — don't log
+            // it or re-abort.
+            if (settled) return;
+            if (err && err.name === 'AbortError') return;
+            console.error('S3 upload source stream error:', err && err.message);
             if (upload) {
                 try { upload.abort(); } catch (_) { /* ignore */ }
             }
@@ -75,17 +148,28 @@ module.exports = function (s, config, lang) {
             upload = new Upload({
                 client,
                 params,
+                // ~5 MB parts, up to 4 in flight => ~20 MB RAM ceiling per upload.
                 partSize: 5 * 1024 * 1024,
                 queueSize: 4,
                 leavePartsOnError: false,
             });
+
+            // Hard ceiling on wall-clock time spent across all retries.
+            // Prevents an upload from sitting in retry-backoff forever when
+            // the network is broken (DNS flapping, packet loss, etc).
+            timeoutTimer = setTimeout(() => {
+                console.error('S3 upload timeout, aborting:', params.Key);
+                try { upload.abort(); } catch (_) { /* ignore */ }
+            }, UPLOAD_TIMEOUT_MS);
+
             await upload.done();
-            if (streamErr) throw streamErr;
         } catch (err) {
-            console.error('AMZ uploadStream', groupKey, err);
+            console.error('AMZ uploadStream', groupKey, err && err.message);
             response.ok = false;
             response.err = err;
         } finally {
+            settled = true;
+            if (timeoutTimer) clearTimeout(timeoutTimer);
             sourceStream.removeListener('error', onStreamError);
             safeDestroyStream(sourceStream);
         }
@@ -144,6 +228,12 @@ module.exports = function (s, config, lang) {
                 },
                 region: userDetails.aws_region,
                 maxAttempts: 3,
+                // Bound the per-attempt time so a flaky network can't hang
+                // a single request for minutes before the retry loop sees it.
+                requestHandler: {
+                    connectionTimeout: CONNECTION_TIMEOUT_MS,
+                    socketTimeout: SOCKET_TIMEOUT_MS,
+                },
             });
         }
     }
@@ -195,6 +285,16 @@ module.exports = function (s, config, lang) {
             return;
         }
 
+        // Guard 0: too many uploads already in flight for this group.
+        // Local file stays on disk; nothing is lost, we just don't pile up.
+        if (activeCount(groupKey) >= MAX_CONCURRENT_UPLOADS_PER_GROUP) {
+            console.warn(
+                `S3: dropping upload for group ${groupKey} - concurrency limit ` +
+                `(${MAX_CONCURRENT_UPLOADS_PER_GROUP}) reached. Local file kept on disk.`
+            );
+            return;
+        }
+
         const filename = `${s.formattedTime(insertQuery.time)}.${insertQuery.ext}`;
         const sourcePath = k.dir + filename;
         const bucket = s.group[groupKey].init.aws_s3_bucket;
@@ -212,6 +312,7 @@ module.exports = function (s, config, lang) {
         // Otherwise two callers could both pass the in-flight check, both
         // await HeadObject, both see "not there", and both upload.
         inFlightUploads.add(flightKey);
+        bumpActive(groupKey, +1);
 
         (async () => {
             try {
@@ -260,6 +361,7 @@ module.exports = function (s, config, lang) {
                 console.error('S3 uploadVideo error:', err);
             } finally {
                 inFlightUploads.delete(flightKey);
+                bumpActive(groupKey, -1);
             }
         })();
     }
@@ -277,6 +379,16 @@ module.exports = function (s, config, lang) {
         }
 
         const groupKey = e.ke;
+
+        // Guard 0: too many uploads already in flight for this group.
+        if (activeCount(groupKey) >= MAX_CONCURRENT_UPLOADS_PER_GROUP) {
+            console.warn(
+                `S3: dropping timelapse frame for group ${groupKey} - concurrency limit ` +
+                `(${MAX_CONCURRENT_UPLOADS_PER_GROUP}) reached.`
+            );
+            return;
+        }
+
         const bucket = s.group[groupKey].init.aws_s3_bucket;
         const saveLocation =
             s.group[groupKey].init.aws_s3_dir + groupKey + '/' + e.mid + '_timelapse/' + queryInfo.filename;
@@ -290,6 +402,7 @@ module.exports = function (s, config, lang) {
 
         // Reserve synchronously, before any await — same reasoning as uploadVideo.
         inFlightUploads.add(flightKey);
+        bumpActive(groupKey, +1);
 
         (async () => {
             try {
@@ -335,6 +448,7 @@ module.exports = function (s, config, lang) {
                 console.error('S3 onInsertTimelapseFrame error:', err);
             } finally {
                 inFlightUploads.delete(flightKey);
+                bumpActive(groupKey, -1);
             }
         })();
     }
@@ -384,6 +498,15 @@ module.exports = function (s, config, lang) {
         return result.Body;
     }
 
+    // ---- registration ---------------------------------------------------
+    //
+    // NOTE: the original module had
+    //   onInsertTimelapseFrame: (() => {}) || onInsertTimelapseFrame,
+    //   onDeleteTimelapseFrameFromCloud: (() => {}) || onDeleteTimelapseFrameFromCloud,
+    // Because `||` returns the first truthy operand and an arrow function
+    // is always truthy, both handlers were silently replaced by no-ops.
+    // Wiring up the real functions below; if you actually meant to disable
+    // them, revert these two lines.
     s.addCloudUploader({
         name: 's3',
         loadGroupAppExtender: loadGroupApp,
@@ -400,6 +523,7 @@ module.exports = function (s, config, lang) {
         onGetVideoData,
     });
 
+    // ---- settings (unchanged) -------------------------------------------
     return {
         "evaluation": "details.use_aws_s3 !== '0'",
         "name": lang["Amazon S3"],
