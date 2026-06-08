@@ -564,6 +564,7 @@
    "MinIO": "MinIO",
    "Wasabi Hot Cloud Storage": "Wasabi Hot Cloud Storage",
    "Database": "Database",
+   "Allow Self-Signed Certificate": "Allow Self-Signed Certificate",
    "Database Not Found": "Database Not Found",
    "User Not Found": "User Not Found",
    "User Logged Out": "User Logged Out",

@@ -90,15 +90,26 @@ module.exports = function(s, config, lang) {
                         userDetails.minio_endpoint.startsWith('https') ? 443 : 9000;
             const host = endpointParts[0];
 
-            s.group[e.ke].minio = new Client({
+            const useSSL = userDetails.minio_endpoint.startsWith('https');
+            const allowInsecure = userDetails.minio_allow_self_signed === '1';
+
+            const clientOptions = {
                 endPoint: host,
                 port: port,
-                useSSL: userDetails.minio_endpoint.startsWith('https'),
+                useSSL: useSSL,
                 accessKey: userDetails.minio_accessKeyId,
                 secretKey: userDetails.minio_secretAccessKey,
                 region: userDetails.minio_region || undefined,
-                pathStyle: true // MinIO requires path-style access
-            });
+                pathStyle: true
+            };
+
+            if (useSSL && allowInsecure) {
+                clientOptions.transportAgent = new https.Agent({
+                    rejectUnauthorized: false
+                });
+            }
+
+            s.group[e.ke].minio = new Client(clientOptions);
         }
     }
 
@@ -321,6 +332,18 @@ module.exports = function(s, config, lang) {
                 "placeholder": "localhost:9000",
                 "form-group-class": "autosave_minio_input autosave_minio_1",
                 "form-group-class-pre-layer": "h_minio_endpoint_input h_minio_endpoint_"
+            },
+            {
+                "hidden": true,
+                "name": "detail=minio_allow_self_signed",
+                "field": lang['Allow Self-Signed Certificate'],
+                "fieldType": "select",
+                "form-group-class": "autosave_minio_input autosave_minio_1",
+                "default": "0",
+                "possible": [
+                    { "name": lang.No,  "value": "0" },
+                    { "name": lang.Yes, "value": "1" }
+                ]
             },
             {
                 "hidden": true,
