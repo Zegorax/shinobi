@@ -1,31 +1,41 @@
 var fs = require('fs');
 module.exports = function(s,config,lang){
     //directories
+    const {
+        isValidPath,
+    } = require('./basic/utils.js')(process.cwd(),config)
     s.group = {}
-    if(!config.windowsTempDir&&s.isWin===true){config.windowsTempDir='C:/Windows/Temp'}
+    const defaultWindowsTempPath = 'C:/Windows/Temp';
+    const defaultVideosPath = s.mainDirectory+'/videos/';
+    const defaultFileBinPath = s.mainDirectory+'/fileBin/';
+    if(!config.windowsTempDir&&s.isWin===true){config.windowsTempDir=defaultWindowsTempPath}
     if(!config.defaultMjpeg){config.defaultMjpeg=s.mainDirectory+'/web/libs/img/bg.jpg'}
     //default stream folder check
-    if(!config.streamDir){
+    if(!config.streamDir || !isValidPath(config.streamDir)){
         if(s.isWin === false){
             config.streamDir = '/dev/shm'
         }else{
             config.streamDir = config.windowsTempDir
         }
-        config.shmDir = `${s.checkCorrectPathEnding(config.streamDir)}`
         if(!fs.existsSync(config.streamDir)){
-            config.streamDir = s.mainDirectory+'/streams/'
+            if(fs.existsSync('/dev/shm')){
+                config.streamDir = '/dev/shm/streams/'
+            }else{
+                config.streamDir = s.mainDirectory+'/streams/'
+            }
         }else{
             config.streamDir += '/streams/'
         }
     }
-    if(!config.videosDir){config.videosDir=s.mainDirectory+'/videos/'}
-    if(!config.binDir){config.binDir=s.mainDirectory+'/fileBin/'}
-    if(!config.addStorage){config.addStorage=[]}
-    s.dir={
+    if(!config.videosDir || !isValidPath(config.videosDir)){config.videosDir = defaultVideosPath}
+    if(!config.binDir || !isValidPath(config.binDir)){config.binDir = defaultFileBinPath}
+    if(!config.addStorage || !(config.addStorage instanceof Array)){config.addStorage = []}
+    const addStorage = config.addStorage.filter(item => isValidPath(item.path))
+    s.dir = {
         videos: s.checkCorrectPathEnding(config.videosDir),
         streams: s.checkCorrectPathEnding(config.streamDir),
         fileBin: s.checkCorrectPathEnding(config.binDir),
-        addStorage: config.addStorage,
+        addStorage,
         languages: s.location.languages+'/'
     };
     //streams dir

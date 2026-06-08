@@ -12,6 +12,7 @@ module.exports = (s,config,lang) => {
     const {
         parseJSON,
     } = require('../basic/utils.js')(process.cwd(),config)
+    const ignoreDtsAndGenPts = `+genpts+igndts -muxdelay 0 -muxpreload 0`
     if(!config.outputsWithAudio)config.outputsWithAudio = ['hls','flv','mp4','rtmp'];
     if(!config.outputsNotCapableOfPresets)config.outputsNotCapableOfPresets = [];
     const hasCudaEnabled = (monitor) => {
@@ -192,9 +193,9 @@ module.exports = (s,config,lang) => {
         //`e` is the monitor object
         //`x` is an object used to contain temporary values.
         const channelStreamDirectory = !isNaN(parseInt(number)) ? `${e.sdir || s.getStreamsDirectory(e)}channel${number}/` : e.sdir
-        if(channelStreamDirectory !== e.sdir && !fs.existsSync(channelStreamDirectory)){
+        if(channelStreamDirectory !== e.sdir){
             try {
-                fs.mkdirSync(channelStreamDirectory)
+                fs.mkdirSync(channelStreamDirectory, { recursive: true })
             }catch(err){
                 // s.debugLog(err)
             }
@@ -415,6 +416,9 @@ module.exports = (s,config,lang) => {
             if(e.details.stream_rotate && e.details.stream_rotate !== "no" && e.details.stream_vcodec !== 'copy'){
                 streamFilters.push(buildRotationFiltersFromConfiguration(`stream_`,e))
             }
+            if(!arrayContains('-fflags',streamFlags)){
+                streamFlags.push(`-fflags ${ignoreDtsAndGenPts}`)
+            }
             if(outputCanHaveAudio && audioCodec !== 'no'){
                 streamFlags.push(`-c:a ` + audioCodec)
             }else{
@@ -494,15 +498,22 @@ module.exports = (s,config,lang) => {
                 streamFlags.push(e.details.custom_output)
             }
             if(streamChannels){
+                const usedPipeNumbers = new Set()
                 streamChannels.forEach(function(v,n){
-                    streamFlags.push(createStreamChannel(e,n + config.pipeAddition,v))
+                    const pipeNumber = n + config.pipeAddition
+                    if(usedPipeNumbers.has(pipeNumber)){
+                        s.debugLog(`Duplicate pipe number ${pipeNumber} for stream channel ${n}, skipping.`)
+                        return
+                    }
+                    usedPipeNumbers.add(pipeNumber)
+                    streamFlags.push(createStreamChannel(e,pipeNumber,v))
                 })
             }
         }
         return streamFlags.join(' ')
     }
     const buildJpegApiOutput = function(e){
-        if(e.details.snap === '1'){
+        if(config.liveJpegApiEnabled && e.details.snap === '1'){
             const isCudaEnabled = hasCudaEnabled(e)
             const videoFlags = []
             const videoFilters = []
@@ -538,7 +549,8 @@ module.exports = (s,config,lang) => {
             const audioCodec = e.details.acodec === 'default' ? defaultAudioCodec : e.details.acodec ? e.details.acodec : defaultAudioCodec
             const videoQuality = e.details.crf ? e.details.crf : '1'
             const videoFps = !isNaN(parseFloat(e.fps)) && e.fps !== '0' ? parseFloat(e.fps) : null
-            const segmentLengthInMinutes = !isNaN(parseFloat(e.details.cutoff)) ? parseFloat(e.details.cutoff) : '15'
+            let segmentLengthInMinutes = parseFloat(e.details.cutoff) || 15
+            segmentLengthInMinutes = segmentLengthInMinutes < 1 ? 1 : segmentLengthInMinutes > 15 ? 15 : segmentLengthInMinutes
             const inputMap = buildInputMap(e,e.details.input_map_choices.record)
             const { videoWidth, videoHeight } = validateDimensions(e.details.record_scale_x,e.details.record_scale_y)
             const isNotCertainHwAccel = videoCodec !== 'h264_nvmpi' && videoCodec !== 'h264_vaapi';
@@ -562,6 +574,9 @@ module.exports = (s,config,lang) => {
             }
             if(videoExtIsMp4 && !config.noDefaultRecordingSegmentFormatOptions){
                 customRecordingFlags.push(`-segment_format_options movflags=faststart`)
+            }
+            if(!arrayContains('-fflags',customRecordingFlags)){
+                customRecordingFlags.push(`-fflags ${ignoreDtsAndGenPts}`)
             }
             if(videoCodec === 'h264_vaapi'){
                 recordingFilters.push('format=nv12,hwupload')
@@ -615,6 +630,9 @@ module.exports = (s,config,lang) => {
                 outputFlags.push(buildInputMap(e,e.details.input_map_choices.detector_audio))
             }else{
                 outputFlags.push('-map 0:a')
+            }
+            if(!arrayContains('-fflags',outputFlags)){
+                outputFlags.push(`-fflags ${ignoreDtsAndGenPts}`)
             }
             outputFlags.push('-acodec pcm_s16le -f s16le -ac 1 -ar 16000 pipe:6')
         }
@@ -763,6 +781,9 @@ module.exports = (s,config,lang) => {
                     outputFlags.push(`-g 1`)
                 }
             }
+            if(!arrayContains('-fflags',outputFlags)){
+                outputFlags.push(`-fflags ${ignoreDtsAndGenPts}`)
+            }
             outputFlags.push(`-f hls -live_start_index -3 -hls_time ${hlsTime} -hls_list_size ${hlsListSize} -start_number 0 -hls_allow_cache 0 -hls_flags +delete_segments+omit_endlist+discont_start "${e.sdir}detectorStream.m3u8"`)
         }
         return outputFlags.join(' ')
@@ -848,6 +869,9 @@ module.exports = (s,config,lang) => {
         } = getDefaultSubstreamFields(monitor)
         ffmpegParts.push(`-loglevel ${monitor.details.loglevel || 'warning'}`)
         ffmpegParts.push(createInputMap(monitor,channelNumber,inputAndConnectionFields))
+        if(!arrayContains('-fflags',ffmpegParts)){
+            ffmpegParts.push(`-fflags ${ignoreDtsAndGenPts}`)
+        }
         ffmpegParts.push(createStreamChannel(monitor,channelNumber,outputFields))
         return ffmpegParts.join(' ')
     }

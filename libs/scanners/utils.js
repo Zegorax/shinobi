@@ -44,9 +44,120 @@ module.exports = (s,config,lang) => {
           (ipl >> 8 & 255) + '.' +
           (ipl & 255) );
     }
-    const runOnvifScanner = (options,foundCameraCallback) => {
+
+    // --- Scan state controller ---
+    // Holds the mutable state for a running scan session.
+    // A new controller is created each time runOnvifScanner() is called,
+    // so concurrent scans each have independent state.
+    const createScanController = () => {
+        let cancelled = false;   // true = stop permanently, discard progress
+        let paused = false;      // true = hold between batches, resume later
+        let resumeResolve = null;// resolve handle for the pause-gate promise
+
+        return {
+            // Cancel the scan entirely. Any in-flight batch finishes naturally,
+            // then the loop exits. Accumulated results are still returned.
+            cancel() {
+                cancelled = true;
+                // If we are currently paused, unblock so the loop can exit.
+                if (resumeResolve) {
+                    resumeResolve();
+                    resumeResolve = null;
+                }
+            },
+            // Pause between batches. The current batch finishes before halting.
+            pause() {
+                if (!cancelled) paused = true;
+            },
+            // Resume a paused scan.
+            resume() {
+                paused = false;
+                if (resumeResolve) {
+                    resumeResolve();
+                    resumeResolve = null;
+                }
+            },
+            get isCancelled() { return cancelled; },
+            get isPaused()    { return paused; },
+            // Called by the scan loop between batches to honour pause/cancel.
+            // Returns true when the loop should stop (cancelled).
+            async wait() {
+                if (cancelled) return true;
+                if (paused) {
+                    // Block until resume() or cancel() is called.
+                    await new Promise(resolve => { resumeResolve = resolve; });
+                }
+                return cancelled;
+            }
+        };
+    }
+
+    // Active controllers keyed by scanId so callers can control them later.
+    const activeScans = {};
+    const activeScansFound = {};
+
+    // Stop (cancel) a scan by id.
+    const cancelScan = (scanId, tx) => {
+        if (activeScans[scanId]) {
+            tx({ f: 'onvif_scan_cancel' })
+            activeScans[scanId].cancel();
+            tx({ f: 'onvif_scan_ended', foundNumber: activeScansFound[scanId].filter(item => !item.ff).length })
+            delete(activeScans[scanId])
+            delete(activeScansFound[scanId])
+            return true
+        }
+        return false
+    };
+
+    // Pause a scan by id.
+    const pauseScan = (scanId) => {
+        if (activeScans[scanId]) {
+            activeScans[scanId].pause();
+            return true
+        }
+        return false
+    };
+
+    // Resume a paused scan by id.
+    const resumeScan = (scanId) => {
+        if (activeScans[scanId]) {
+            activeScans[scanId].resume();
+            return true
+        }
+        return false
+    };
+
+    // Returns a snapshot of all active scan ids and their current state.
+    const getScanStatus = (scanId) => {
+        if (scanId) {
+            const ctrl = activeScans[scanId];
+            if (!ctrl) return null;
+            return { scanId, cancelled: ctrl.isCancelled, paused: ctrl.isPaused, found: activeScansFound[scanId] };
+        }
+        return Object.keys(activeScans).map(id => ({
+            scanId: id,
+            cancelled: activeScans[id].isCancelled,
+            paused: activeScans[id].isPaused,
+            found: activeScansFound[id]
+        }));
+    };
+
+    const runOnvifScanner = async (options, tx, onProgress) => {
+        const scanId = options.scanId || `scan_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
+        if(activeScans[scanId]){
+            tx({ f: 'onvif_scan_started_before' })
+            return
+        }
+        tx({ f: 'onvif_scan_started' })
+        const controller = createScanController();
+        activeScans[scanId] = controller;
+        activeScansFound[scanId] = [];
         var ip = options.ip.replace(/ /g,'')
         var ports = options.port.replace(/ /g,'')
+        function callback(result){
+            activeScansFound[scanId].push(result);
+            if(tx)tx(result)
+        }
         if(options.ip === ''){
             var interfaces = os.networkInterfaces()
             var addresses = []
@@ -112,91 +223,111 @@ module.exports = (s,config,lang) => {
             })
         })
         var responseList = []
-        hitList.forEach(async (camera) => {
-            try{
-                var device = new onvif.OnvifDevice(camera)
-                var info = await device.init()
-                var date = await device.services.device.getSystemDateAndTime()
-                var stream = await device.services.media.getStreamUri({
-                    ProfileToken : device.current_profile.token,
-                    Protocol : 'RTSP'
-                })
+        const totalItems = hitList.length
+        var processedItems = 0
+        const BATCH_SIZE = 20
+        for(let i = 0; i < hitList.length; i += BATCH_SIZE){
+            const shouldStop = await controller.wait();
+            if (shouldStop) break;
 
-                var cameraResponse = {
-                    ip: camera.ip,
-                    port: camera.port,
-                    info: info,
-                    date: date,
-                    uri: stream.data.GetStreamUriResponse.MediaUri.Uri
-                }
+            const batch = hitList.slice(i, i + BATCH_SIZE)
+            await Promise.all(batch.map(async (camera) => {
                 try{
-                    const camPtzConfigs = (await device.services.ptz.getConfigurations()).data.GetConfigurationsResponse
-                    if(
-                        camPtzConfigs.PTZConfiguration &&
-                        (
-                            camPtzConfigs.PTZConfiguration.PanTiltLimits ||
-                            camPtzConfigs.PTZConfiguration.ZoomLimits
-                        )
-                    ){
-                        cameraResponse.isPTZ = true
-                    }
-                }catch(err){
-                    s.debugLog(err)
-                }
-                responseList.push(cameraResponse)
-                var imageSnap
-                try{
-                    const snapUri = addCredentialsToUrl({
-                        username: onvifUsername,
-                        password: onvifPassword,
-                        url: (await device.services.media.getSnapshotUri({
-                            ProfileToken : device.current_profile.token,
-                        })).data.GetSnapshotUriResponse.MediaUri.Uri,
-                    });
-                    imageSnap = (await getBuffer(snapUri)).toString('base64');
-                }catch(err){
-                    s.debugLog(err)
-                }
-                if(foundCameraCallback)foundCameraCallback(Object.assign(cameraResponse,{f: 'onvif', snapShot: imageSnap}))
-            }catch(err){
-                const searchError = (find) => {
-                    return stringContains(find,err.message,true)
-                }
-                var foundDevice = false
-                var errorMessage = ''
-                switch(true){
-                    //ONVIF camera found but denied access
-                    case searchError('400'): //Bad Request - Sender not Authorized
-                        foundDevice = true
-                        errorMessage = lang.ONVIFErr400
-                    break;
-                    case searchError('405'): //Method Not Allowed
-                        foundDevice = true
-                        errorMessage = lang.ONVIFErr405
-                    break;
-                    //Webserver exists but undetermined if IP Camera
-                    case searchError('404'): //Not Found
-                        foundDevice = true
-                        errorMessage = lang.ONVIFErr404
-                    break;
-                }
-                if(foundDevice && foundCameraCallback){
-                    foundCameraCallback({
-                        f: 'onvif',
-                        ff: 'failed_capture',
+                    var device = new onvif.OnvifDevice(camera)
+                    var info = await device.init()
+                    var date = await device.services.device.getSystemDateAndTime()
+                    var stream = await device.services.media.getStreamUri({
+                        ProfileToken : device.current_profile.token,
+                        Protocol : 'RTSP'
+                    })
+                    var cameraResponse = {
                         ip: camera.ip,
                         port: camera.port,
-                        error: errorMessage
-                    })
+                        info: info,
+                        date: date,
+                        uri: stream.data.GetStreamUriResponse.MediaUri.Uri
+                    }
+                    try{
+                        const camPtzConfigs = (await device.services.ptz.getConfigurations()).data.GetConfigurationsResponse
+                        if(
+                            camPtzConfigs.PTZConfiguration &&
+                            (
+                                camPtzConfigs.PTZConfiguration.PanTiltLimits ||
+                                camPtzConfigs.PTZConfiguration.ZoomLimits
+                            )
+                        ){
+                            cameraResponse.isPTZ = true
+                        }
+                    }catch(err){
+                        s.debugLog(err)
+                    }
+                    responseList.push(cameraResponse)
+                    var imageSnap
+                    try{
+                        const snapUri = addCredentialsToUrl({
+                            username: onvifUsername,
+                            password: onvifPassword,
+                            url: (await device.services.media.getSnapshotUri({
+                                ProfileToken : device.current_profile.token,
+                            })).data.GetSnapshotUriResponse.MediaUri.Uri,
+                        });
+                        imageSnap = (await getBuffer(snapUri)).toString('base64');
+                    }catch(err){
+                        s.debugLog(err)
+                    }
+                    callback(Object.assign(cameraResponse,{f: 'onvif', snapShot: imageSnap}))
+                }catch(err){
+                    const searchError = (find) => {
+                        return stringContains(find,err.message,true)
+                    }
+                    var foundDevice = false
+                    var errorMessage = ''
+                    switch(true){
+                        case searchError('400'):
+                            foundDevice = true
+                            errorMessage = lang.ONVIFErr400
+                        break;
+                        case searchError('405'):
+                            foundDevice = true
+                            errorMessage = lang.ONVIFErr405
+                        break;
+                        case searchError('404'):
+                            foundDevice = true
+                            errorMessage = lang.ONVIFErr404
+                        break;
+                    }
+                    if(foundDevice){
+                        callback({
+                            f: 'onvif',
+                            ff: 'failed_capture',
+                            ip: camera.ip,
+                            port: camera.port,
+                            error: errorMessage
+                        })
+                    }
+                    if(config.debugLogVerbose)s.debugLog(err);
                 }
-                if(config.debugLogVerbose)s.debugLog(err);
-            }
-        })
-        return responseList
+            }))
+
+            processedItems = Math.min(i + BATCH_SIZE, totalItems)
+            const percent = totalItems > 0
+                ? Math.round((processedItems / totalItems) * 100)
+                : 100
+            if(onProgress) onProgress(percent, processedItems, totalItems)
+        }
+
+        tx({ f: 'onvif_scan_ended', foundNumber: responseList.length })
+        delete(activeScans[scanId]);
+        delete(activeScansFound[scanId]);
+        return { ok: true, scanId, results: responseList };
     }
     return {
-        ipRange: ipRange,
-        portRange: portRange,
-        runOnvifScanner: runOnvifScanner,
+        ipRange,
+        portRange,
+        runOnvifScanner,
+        cancelScan,
+        pauseScan,
+        resumeScan,
+        getScanStatus,
     }
 }

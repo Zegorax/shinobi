@@ -1,10 +1,8 @@
 const async = require("async");
 module.exports = function(s,config){
     const isMySQL = config.databaseType === 'mysql';
-    const runQuery = async.queue(function(data, callback) {
-        s.databaseEngine
-        .raw(data.query,data.values)
-        .asCallback(callback)
+    const runQuery = async.queue(function({ dbQuery }, callback) {
+        dbQuery.asCallback(callback)
     }, 4);
     function stringToSqlTime(value){
         newValue = new Date(value.replace('T',' '))
@@ -91,6 +89,7 @@ module.exports = function(s,config){
         if(config.debugLogVerbose && config.debugLog === true){
             s.debugLog('STACK TRACE, NOT AN ',new Error())
         }
+        console.error(new Date())
         console.error(err)
         // CANNOT USE `dbQuery.toString()` because it breaks the query
         console.error(options)
@@ -107,11 +106,11 @@ module.exports = function(s,config){
             var dbQuery
             switch(options.action){
                 case'select':
-                    options.columns = options.columns.indexOf(',') === -1 ? [options.columns] : options.columns.split(',');
+                    options.columns = options.columns ? options.columns.indexOf(',') === -1 ? [options.columns] : options.columns.split(',') : ['*'];
                     dbQuery = s.databaseEngine.select(...options.columns).from(options.table)
                 break;
                 case'count':
-                    options.columns = options.columns.indexOf(',') === -1 ? [options.columns] : options.columns.split(',');
+                    options.columns = options.columns ? options.columns.indexOf(',') === -1 ? [options.columns] : options.columns.split(',') : ['*'];
                     dbQuery = s.databaseEngine(options.table)
                     dbQuery.count(options.columns)
                 break;
@@ -155,7 +154,9 @@ module.exports = function(s,config){
                 console.log(JSON.stringify(options,null,3))
             }
             if(callback || options.update || options.insert || options.action === 'delete'){
-                dbQuery.asCallback(function(err,r) {
+                runQuery.push({
+                    dbQuery,
+                },function(err,r){
                     if(err){
                         knexError(dbQuery,options,err)
                     }
@@ -216,6 +217,9 @@ module.exports = function(s,config){
        }
        if(options.archived){
            whereQuery.push(['archive','=',`1`])
+       }
+       if(options.itemType){
+           whereQuery.push(['type','=',options.itemType])
        }
        if(options.filename){
            whereQuery.push(['filename','=',options.filename])
@@ -325,6 +329,7 @@ module.exports = function(s,config){
         const groupKey = options.groupKey
         const monitorId = options.monitorId
         const archived = options.archived
+        const itemType = options.type
         const theTableSelected = options.table
         const endIsStartTo = options.endIsStartTo
         const userDetails = user.details
@@ -345,6 +350,7 @@ module.exports = function(s,config){
             limit: options.noLimit === '1' ? '0' : options.limit,
             archived: archived,
             rowType: rowName,
+            itemType: itemType,
             endIsStartTo: endIsStartTo
         },(response) => {
             const limit = response.limit
@@ -387,6 +393,7 @@ module.exports = function(s,config){
                     endOperator: endTimeOperator,
                     archived: archived,
                     type: 'count',
+                    itemType: itemType,
                     endIsStartTo: endIsStartTo
                 },(response) => {
                     const count = response.count
@@ -410,12 +417,32 @@ module.exports = function(s,config){
     }
     const knexQueryPromise = (options) => {
         return new Promise((resolve,reject) => {
-            knexQuery(options,(err,rows) => {
-                resolve({
-                    ok: !err,
-                    err: err,
-                    rows: rows,
-                })
+            knexQuery(options, (err,rows) => {
+                if(
+                    err &&
+                    (
+                        err.code === 'ECONNRESET' ||
+                        err.code === 'ECONNREFUSED'
+                    )
+                ){
+                    console.error('SQL ECONNRESET : Trying Request Again!', new Date())
+                    setTimeout(async function(){
+                        resolve(await knexQueryPromise(options))
+                    }, 1000 * 30)
+                }else{
+                    resolve({
+                        ok: !err,
+                        err: err,
+                        rows: rows,
+                    })
+                }
+            })
+        })
+    }
+    const sqlQueryBetweenTimesWithPermissionsPromise = (options) => {
+        return new Promise((resolve,reject) => {
+            sqlQueryBetweenTimesWithPermissions(options, (response) => {
+                resolve(response)
             })
         })
     }
@@ -513,17 +540,18 @@ module.exports = function(s,config){
         return query
     }
     return {
-        knexQuery: knexQuery,
-        knexQueryPromise: knexQueryPromise,
-        knexError: knexError,
-        cleanSqlWhereObject: cleanSqlWhereObject,
-        processSimpleWhereCondition: processSimpleWhereCondition,
-        processWhereCondition: processWhereCondition,
-        mergeQueryValues: mergeQueryValues,
-        getDatabaseRows: getDatabaseRows,
-        sqlQuery: sqlQuery,
-        connectDatabase: connectDatabase,
-        sqlQueryBetweenTimesWithPermissions: sqlQueryBetweenTimesWithPermissions,
+        knexQuery,
+        knexQueryPromise,
+        knexError,
+        cleanSqlWhereObject,
+        processSimpleWhereCondition,
+        processWhereCondition,
+        mergeQueryValues,
+        getDatabaseRows,
+        sqlQuery,
+        connectDatabase,
+        sqlQueryBetweenTimesWithPermissions,
+        sqlQueryBetweenTimesWithPermissionsPromise,
         currentTimestamp,
         createTable,
         alterColumn,

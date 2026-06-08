@@ -6,7 +6,11 @@ const fetch  = require('node-fetch');
 const FormData = require('form-data');
 const { AbortController } = require('node-abort-controller')
 const DigestFetch = require('digest-fetch')
+const https = require('https');
 module.exports = (processCwd,config) => {
+    let httpsAgent = new https.Agent({
+        rejectUnauthorized: false,
+    });
     const parseJSON = (string) => {
         var parsed
         try{
@@ -90,7 +94,7 @@ module.exports = (processCwd,config) => {
     }
     const fetchTimeout = (url, ms, { signal, ...options } = {}) => {
         const controller = new AbortController();
-        const promise = fetch(url, { signal: controller.signal, ...options });
+        const promise = fetch(url, { signal: controller.signal, agent: httpsAgent, ...options });
         if (signal) signal.addEventListener("abort", () => controller.abort());
         const timeout = setTimeout(() => controller.abort(), ms);
         return promise.finally(() => clearTimeout(timeout));
@@ -251,10 +255,10 @@ module.exports = (processCwd,config) => {
             } catch (e) {
               if (currentIsWithinDetectorFilters) {
                 // Special handling for detector_filters - allow comparison operators
-                obj[key] = obj[key].replace(/[^\w\s.\-=+()\[\]*$@!`^%#:?\/&,><=!]/gi, '');
+                obj[key] = obj[key].replace(/[^\w\s.\-=+(){}\[\]*$@!`^%#:?\/&,><=!'|"]/gi, '');
               } else {
                 // Normal string cleaning
-                obj[key] = obj[key].replace(/[^\w\s.\-=+()\[\]*$@!`^%#:?\/&,]/gi, '');
+                obj[key] = obj[key].replace(/[^\w\s.\-=+(){}\[\]*$@!`^%#:?\/&,'|"]/gi, '');
               }
             }
           }
@@ -274,9 +278,9 @@ module.exports = (processCwd,config) => {
                   obj[key][index] = cleanStringsInObject(parsed, currentIsWithinDetectorFilters);
                 } catch (e) {
                   if (currentIsWithinDetectorFilters) {
-                    obj[key][index] = item.replace(/[^\w\s.\-=+()\[\]*$@!`^%#:?\/&,><=!]/gi, '');
+                    obj[key][index] = item.replace(/[^\w\s.\-=+(){}\[\]*$@!`^%#:?\/&,><=!'|"]/gi, '');
                   } else {
-                    obj[key][index] = item.replace(/[^\w\s.\-=+()\[\]*$@!`^%#:?\/&,]/gi, '');
+                    obj[key][index] = item.replace(/[^\w\s.\-=+(){}\[\]*$@!`^%#:?\/&,'|"]/gi, '');
                   }
                 }
               } else if (typeof item === 'object' && item !== null) {
@@ -287,6 +291,25 @@ module.exports = (processCwd,config) => {
         }
       }
       return obj;
+    }
+    function convertNumbersToStrings(form) {
+        if (!form || !form.details || typeof form.details !== 'object') {
+            return form;
+        }
+        for (let key in form.details) {
+            if (typeof form.details[key] === 'number') {
+                form.details[key] = form.details[key].toString();
+            }
+        }
+        return form;
+    }
+    function isValidPath(givenPath, startsWithIgnore){
+        let checkPath = `${givenPath}`
+        if(!givenPath)return false;
+        if(startsWithIgnore && givenPath.startsWith(startsWithIgnore)){
+            checkPath = checkPath.replace(startsWithIgnore,'')
+        }
+        return /^(\/?[a-z0-9A-Z\-_. ]+)*\/?$/.test(checkPath.replace('__DIR__',processCwd))
     }
     return {
         parseJSON: parseJSON,
@@ -312,5 +335,7 @@ module.exports = (processCwd,config) => {
         moveFile,
         setTimeoutPromise,
         cleanStringsInObject,
+        convertNumbersToStrings,
+        isValidPath,
     }
 }

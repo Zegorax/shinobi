@@ -17,6 +17,8 @@ module.exports = function(s){
         config.productType = 'CE'
     }
     //config defaults
+    if(config.monitorStartQueueSize === undefined){config.monitorStartQueueSize=1}
+    if(config.monitorStartQueueDelay === undefined){config.monitorStartQueueDelay=0.5}
     if(config.cpuUsageMarker === undefined){config.cpuUsageMarker='%Cpu'}
     if(config.customCpuCommand === undefined){config.customCpuCommand=null}
     if(config.autoDropCache === undefined){config.autoDropCache=false}
@@ -51,6 +53,7 @@ module.exports = function(s){
     if(config.probeMonitorOnStart === undefined){config.probeMonitorOnStart = true}
     if(config.showLoginTypeSelector === undefined){config.showLoginTypeSelector = true}
     if(config.timezone === undefined){config.timezone = Intl.DateTimeFormat().resolvedOptions().timeZone}
+    if(config.liveJpegApiEnabled === undefined){config.liveJpegApiEnabled = true}
     //Child Nodes
     if(config.childNodes === undefined)config.childNodes = {};
         //enabled

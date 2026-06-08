@@ -6,6 +6,9 @@ var monitorSideList = $('#monitorSideList')
 var sideMenuCollapsePoint = $('#side-menu-collapse-point')
 var floatingHideButton = $('#floating-hide-button')
 var floatingBackButton = $('#floating-back-button')
+var monitorIconsLoaded = $('.monitor-icon.unloaded', sidebarMenuInner)
+var sideListMenuDropdownOpen = null
+var sideListScrollTimeout = null
 function buildTabHtml(tabName,tabLabel,tabIcon){
     return `<li class="nav-link side-menu-link cursor-pointer" page-open="${tabName}">
         <div class="d-flex flex-row">
@@ -25,8 +28,8 @@ function buildTabHtml(tabName,tabLabel,tabIcon){
         </div>
       </li>`
 }
-function drawMonitorIconToMenu(item){
-    var html = `<li class="nav-item monitor-icon monitor_block glM${item.mid}" data-ke="${item.ke}" data-mid="${item.mid}" data-status-code="${item.code}">
+function drawMonitorIconToMenu(item, reloadIconList){
+    var html = `<li class="nav-item monitor-icon unloaded monitor_block glM${item.mid}" data-ke="${item.ke}" data-mid="${item.mid}" data-status-code="${item.code}">
         <div title="Monitor ID : ${item.mid}" class="d-flex d-flex-row align-items-center p-2 mt-0 mb-3 mx-0 btn btn-default rounded shadow-sm cursor-pointer">
           <div class="lh-1 text-start">
             <img class="me-3 snapshot launch-live-grid-monitor" src="${true ? logoLocation196x196 : getApiPrefix('icon') + '/' + item.mid}">
@@ -34,7 +37,7 @@ function drawMonitorIconToMenu(item){
           <div class="lh-1 text-start hidden-squeeze">
             <h1 class="h6 mb-0 lh-1"><span class="monitor_name">${item.name}</span></h1>
             <div class="pt-1">
-                <small class="monitor_status">${definitions['Monitor Status Codes'][item.code] || item.status}</small>
+                <small class="monitor_status">${getMonitorStatus(item)}</small>
             </div>
           </div>
           <div class="flex-fill text-end squeeze-button">
@@ -49,13 +52,15 @@ function drawMonitorIconToMenu(item){
           </div>
         </div>
     </li>`
-    monitorSideList.append(html)
+    monitorSideList.append(html);
+    if(reloadIconList)monitorIconsLoaded = $('.monitor-icon.unloaded', sidebarMenuInner);
 }
 function drawMonitors(){
     monitorSideList.empty()
     $.each(loadedMonitors,function(n,item){
         drawMonitorIconToMenu(item)
     })
+    monitorIconsLoaded = $('.monitor-icon.unloaded', sidebarMenuInner)
 }
 function resizeMonitorIcons(){
     var monitorIcons = sidebarMenuInner.find('.monitor_block img')
@@ -82,10 +87,34 @@ function correctDropdownPosition(dropdownElement){
 }
 function correctDropdownPositionAfterChange(dropdownElement){
     if(sideListMenuDropdownOpen){
-        clearTimeout(sideListScrollTimeout)
-        sideListScrollTimeout = setTimeout(function(){
-            correctDropdownPosition(sideListMenuDropdownOpen)
-        },500)
+        correctDropdownPosition(sideListMenuDropdownOpen)
+    }
+}
+function loadImagesForVisibleSideMenuIcons(){
+    var container = sidebarMenuInner[0];
+    var containerRect = container.getBoundingClientRect();
+    var hasUpdatedIcons = false;
+    monitorIconsLoaded.each(function() {
+        var iconRect = this.getBoundingClientRect();
+
+        // Check if element is within the container's visible area
+        var isVisible = (
+            iconRect.bottom >= containerRect.top &&
+            iconRect.top <= containerRect.bottom &&
+            iconRect.right >= containerRect.left &&
+            iconRect.left <= containerRect.right
+        );
+
+        if (isVisible) {
+            var $icon = $(this);
+            var monitorId = $icon.data('mid'); // This gets data-mid attribute
+            mainSocket.f({ f: 'requestSnapshot', mid: monitorId });
+            $icon.removeClass('unloaded');
+            hasUpdatedIcons = true
+        }
+    });
+    if(hasUpdatedIcons){
+        monitorIconsLoaded = $('.monitor-icon.unloaded', sidebarMenuInner)
     }
 }
 function sortListMonitors(){
@@ -175,6 +204,13 @@ function makeMonitorListSortable(){
         },
     })
 }
+function onSideListScroll(){
+    clearTimeout(sideListScrollTimeout)
+    sideListScrollTimeout = setTimeout(function(){
+        correctDropdownPositionAfterChange()
+        loadImagesForVisibleSideMenuIcons()
+    },500)
+}
 $('#monitors_list_search').keyup(function(){
     var monitorBlocks = monitorSideList.find('.monitor_block');
     var searchTerms = $(this).val().toLowerCase().split(' ')
@@ -192,8 +228,6 @@ $('#monitors_list_search').keyup(function(){
         })
     })
 })
-var sideListMenuDropdownOpen = null
-var sideListScrollTimeout = null
 monitorSideList.on('mouseup','[data-bs-toggle="dropdown"]',function(){
     var dropdownElement = $(this).next()
     sideListMenuDropdownOpen = dropdownElement
@@ -204,14 +238,14 @@ monitorSideList.on('mouseup','[data-bs-toggle="dropdown"]',function(){
 monitorSideList.on('hidden.bs.dropdown', '[data-bs-toggle="dropdown"]', function(e) {
     sideListMenuDropdownOpen = null
 })
-sidebarMenuInner.scroll(correctDropdownPositionAfterChange)
+sidebarMenuInner.scroll(onSideListScroll)
 $('[data-target="#monitorSideList"]').click(function(){
     setTimeout(resizeMonitorIcons,500)
 })
 $(window).resize(function(){
     fixSideMenuScroll()
     resizeMonitorIcons()
-    correctDropdownPositionAfterChange()
+    onSideListScroll()
 })
 onDashboardReady(function(){
     pageTabLinks.find(`.side-menu-link.go-home`).addClass('page-link-active active');

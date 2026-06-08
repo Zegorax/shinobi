@@ -2,10 +2,20 @@ const fs = require('fs');
 const spawn = require('child_process').spawn;
 const {
     mergeDeep,
+    mbToHumanReadable,
 } = require('../common.js')
 module.exports = (config) => {
     var currentlyUpdating = false
+    const isValidStreamName = (streamName) => {
+        const pathTraversalPatterns = [/\.\.\//g, /\/\/+/g, /^\/.*/g];
+        let cleanName = streamName;
+        pathTraversalPatterns.forEach(pattern => {
+            cleanName = cleanName.replace(pattern, '');
+        });
+        return cleanName === streamName;
+    };
     return {
+        isValidStreamName,
         getSystemInfo: (s) => {
             const response = {
                 "Time Started": s.timeStarted,
@@ -20,7 +30,7 @@ module.exports = (config) => {
                 },
                 Machine: {
                     "CPU Core Count": s.coreCount,
-                    "Total RAM": s.totalmem,
+                    "Total RAM": mbToHumanReadable(s.totalmem / (1024 * 1024)),
                     "Operating System Platform": s.platform,
                 },
 
@@ -38,7 +48,6 @@ module.exports = (config) => {
         },
         modifyConfiguration: (postBody, useBase) => {
             return new Promise((resolve, reject) => {
-                console.log(config)
                 const configPath = config.thisIsDocker ? "/config/conf.json" : s.location.config;
                 let configToPost = postBody;
                 if(useBase){
@@ -50,6 +59,7 @@ module.exports = (config) => {
                     }
                 }
                 const configData = JSON.stringify(configToPost, null, 3);
+                s.debugLog(configData)
                 fs.writeFile(configPath, configData, resolve);
             });
         },

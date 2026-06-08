@@ -267,38 +267,13 @@ module.exports = function(s,config,lang){
                 "color": "navy",
                 "info": [
                     {
-                        "field": lang['Force Monitors Per Row'],
-                        attribute:'localStorage="montage_use"',
-                        selector:'st_force_mon_rows',
-                        "description": "",
-                        "default": "0",
-                        "example": "",
-                        "fieldType": "select",
-                        "possible": [
-                            {
-                               "name": lang.No,
-                               "value": "0"
-                            },
-                            {
-                               "name": lang.Yes,
-                               "value": "1"
-                            }
-                        ]
-                    },
-                    {
-                        "field": lang['Monitors per row'],
-                        "form-group-class":"st_force_mon_rows_input st_force_mon_rows_1",
-                        attribute:'localStorage="montage"',
-                        "placeholder": "3",
-                    },
-                    {
                           "field": lang.hlsOptions,
                           "name": "localStorage=hlsOptions",
                           fieldType:"textarea",
                           "placeholder": "{}",
                     },
                 ]
-            },
+             },
              "Preferences": {
                 "name": lang.Preferences,
                 "color": "navy",
@@ -341,6 +316,24 @@ module.exports = function(s,config,lang){
                       attribute:'localStorage="get_server_log"',
                       "description": "",
                       "default": "1",
+                      "example": "",
+                      "fieldType": "select",
+                      "possible": [
+                          {
+                             "name": lang.No,
+                             "value": "0"
+                          },
+                          {
+                             "name": lang.Yes,
+                             "value": "1"
+                          }
+                      ]
+                  },
+                  {
+                      "field": lang['Use 24 Hour Time in Videos Table'],
+                      attribute:'localStorage="use24HourTime"',
+                      "description": "",
+                      "default": "0",
                       "example": "",
                       "fieldType": "select",
                       "possible": [
@@ -1332,8 +1325,12 @@ module.exports = function(s,config,lang){
                             "selected": true
                          },
                          {
-                            "name": lang.Yes,
+                            "name": lang['On Condition Succeed'],
                             "value": "1",
+                         },
+                         {
+                            "name": lang['On Condition Failure'],
+                            "value": "2",
                          }
                       ]
                     },
@@ -1423,79 +1420,7 @@ module.exports = function(s,config,lang){
             },
           }
       },
-      "ONVIF Scanner": {
-           "section": "ONVIF Scanner",
-           "blocks": {
-               "Search Settings": {
-                  "name": lang["Scan Settings"],
-                  "color": "navy",
-                  "blockquote": lang.ONVIFnote,
-                  "section-pre-class": "col-md-4",
-                  "info": [
-                      {
-                         "name": "ip",
-                         "field": lang['IP Address'],
-                         "description": lang["fieldTextIp"],
-                         "example": "10.1.100.1-10.1.100.254",
-                      },
-                      {
-                         "name": "port",
-                         "field": lang['Port'],
-                         "description": lang.separateByCommasOrRange,
-                         "example": "80,7575,8000,8080,8081",
-                      },
-                      {
-                         "name": "user",
-                         "field": lang['Camera Username'],
-                         "placeholder": "Can be left blank.",
-                      },
-                      {
-                         "name": "pass",
-                         "field": lang['Camera Password'],
-                         "fieldType": "password",
-                      },
-                      {
-                         "fieldType": "btn-group",
-                         "btns": [
-                             {
-                                 "fieldType": "btn",
-                                 "forForm": true,
-                                 "class": `btn-block btn-success`,
-                                 "btnContent": `${lang['Search']}<span class="_loading" style="display:none"> &nbsp; <i class="fa fa-pulse fa-spinner"></i></span>`,
-                             },
-                             {
-                                 "fieldType": "btn",
-                                 "class": `btn-default add-all`,
-                                 "btnContent": `${lang['Add All']}`,
-                             },
-                         ],
-                      },
-                 ]
-             },
-             "Found Devices": {
-                "name": lang['Found Devices'],
-                "color": "blue",
-                "section-pre-class": "col-md-8",
-                "info": [
-                    {
-                        "fieldType": "div",
-                        "class": "onvif_result row",
-                    }
-                ]
-            },
-            "Other Devices": {
-               "name": lang['Other Devices'],
-               "color": "danger",
-               "section-pre-class": "col-md-12",
-               "info": [
-                   {
-                       "fieldType": "div",
-                       "class": "onvif_result_error row",
-                   }
-               ]
-           },
-          }
-        },
+      "ONVIF Scanner": require('./onvifScanner.js')(s,config,lang),
      "Camera Probe": {
           "section": "Camera Probe",
           "blocks": {
@@ -2541,9 +2466,31 @@ module.exports = function(s,config,lang){
                                   color: 'red',
                               },
                               {
+                                  label: lang['Open Next Monitors'],
+                                  class: 'open-next-monitors cursor-pointer',
+                                  color: 'blue',
+                              },
+                              {
+                                  label: lang['Open Previous'],
+                                  class: 'open-previous-monitors cursor-pointer',
+                                  color: 'blue',
+                              },
+                              {
                                   label: lang['Remember Positions'],
                                   class: 'cursor-pointer',
                                   attributes: 'shinobi-switch="monitorOrder" ui-change-target=".dot" on-class="dot-green" off-class="dot-grey"',
+                                  color: 'grey',
+                              },
+                              {
+                                  label: lang['Auto Open on Load'],
+                                  class: 'cursor-pointer',
+                                  attributes: 'shinobi-switch="autoOpenOnLoad" ui-change-target=".dot" on-class="dot-green" off-class="dot-grey"',
+                                  color: 'grey',
+                              },
+                              {
+                                  label: lang['Maintain Grid'],
+                                  class: 'cursor-pointer',
+                                  attributes: 'shinobi-switch="liveGridMaintainGrid" ui-change-target=".dot" on-class="dot-green" off-class="dot-grey"',
                                   color: 'grey',
                               },
                               {
@@ -2588,6 +2535,17 @@ module.exports = function(s,config,lang){
                                   attributes: 'shinobi-switch="popOnEvent" ui-change-target=".dot" on-class="dot-green" off-class="dot-grey"',
                                   color: 'grey',
                               },
+                              ...[
+                                  1,2,3
+                                  //,4,6
+                              ].map(gridNumber => {
+                                  return {
+                                      label: `${gridNumber} x ${gridNumber}`,
+                                      class: 'cursor-pointer auto-place-monitors',
+                                      attributes: `data-number="${gridNumber}"`,
+                                      color: 'purple',
+                                  }
+                              }),
                           ]
                       },
                       {
@@ -3323,8 +3281,8 @@ module.exports = function(s,config,lang){
                             {
                                 "fieldType": "btn",
                                 "class": `btn-success fill refresh-data mb-3`,
-                                "icon": `refresh`,
-                                "btnContent": `${lang['Refresh']}`,
+                                "icon": `search`,
+                                "btnContent": `${lang['Search']}`,
                             },
                         ],
                      },
@@ -3339,6 +3297,16 @@ module.exports = function(s,config,lang){
                 noHeader: true,
                "section-pre-class": "col-md-8",
                "info": [
+                   {
+                       "fieldType": "div",
+                       "id": "videosTable_draw_area_notice",
+                       "divContent": `<div class="text-center">
+                            <i class="fa fa-5x mb-3 fa-hand-pointer-o fa-rotate-270"></i>
+                        </div>
+                        <h3 class="text-center">
+                            <div>${lang['Ready to Search']}</div>
+                        </h3>`
+                   },
                    {
                        "fieldType": "table",
                        "attribute": `data-classes="table table-striped"`,

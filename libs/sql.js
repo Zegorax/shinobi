@@ -2,21 +2,13 @@ var fs = require('fs');
 module.exports = function(s,config){
     //sql/database connection with knex
     s.databaseOptions = {
-      client: config.databaseType,
-      connection: config.db,
-    }
-    if(s.databaseOptions.client.indexOf('sqlite')>-1){
-        s.databaseOptions.client = 'sqlite3'
-        s.databaseOptions.useNullAsDefault = true
-        try{
-            require('sqlite3')
-        }catch(err){
-            console.log('Installing SQlite3 Module...')
-            require('child_process').execSync('npm install sqlite3 --unsafe-perm')
+        client: config.databaseType,
+        connection: config.db,
+        pool: {
+            min: config.databasePoolMin || 0,
+            max: config.databasePoolMax || 10,
+            propagateCreateError: true
         }
-    }
-    if(s.databaseOptions.client === 'sqlite3' && s.databaseOptions.connection.filename === undefined){
-        s.databaseOptions.connection.filename = s.mainDirectory+"/shinobi.sqlite"
     }
     const {
         knexQuery,
@@ -30,6 +22,7 @@ module.exports = function(s,config){
         sqlQuery,
         connectDatabase,
         sqlQueryBetweenTimesWithPermissions,
+        sqlQueryBetweenTimesWithPermissionsPromise,
     } = require('./database/utils.js')(s,config)
     s.onBeforeDatabaseLoadExtensions.forEach(function(extender){
         extender(config)
@@ -40,5 +33,6 @@ module.exports = function(s,config){
     s.sqlQuery = sqlQuery
     s.connectDatabase = connectDatabase
     s.sqlQueryBetweenTimesWithPermissions = sqlQueryBetweenTimesWithPermissions
+    s.sqlQueryBetweenTimesWithPermissionsPromise = sqlQueryBetweenTimesWithPermissionsPromise
     require('./database/preQueries.js')(s,config)
 }
